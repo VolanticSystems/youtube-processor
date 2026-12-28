@@ -16,6 +16,7 @@ from processor import (
     insert_transcript_dropdowns,
     parse_chapter_group_output,
 )
+from windowed_summary import context_blocks, drop_repeats, strip_fences
 
 
 # ============================================================
@@ -296,3 +297,45 @@ class TestInsertTranscriptDropdowns:
         summary = '<h1>Title</h1>\n<p>No sections here</p>'
         result = insert_transcript_dropdowns(summary, [], [], "test")
         assert "Title" in result
+
+
+# ============================================================
+# Joining the pieces of a windowed summary
+# ============================================================
+
+def _point(t, text):
+    return f'<li><a href="https://www.youtube.com/watch?v=x&t={t}s">[0:00]</a> {text}</li>\n'
+
+
+class TestPieceJoins:
+    ZINC = "Tissue analysis found about 1,000 times more calcium than zinc in the deposits, too much to stay dissolved."
+
+    def test_repeat_across_a_join_is_removed(self):
+        first = "<ul>" + _point(890, self.ZINC) + "</ul>"
+        second = "<ul>" + _point(900, "Analysis of the tissue deposits found 1,000 times more calcium than zinc.") + _point(960, "Fluorescent dyes then showed tiny spots in younger eyes.") + "</ul>"
+        out = drop_repeats(first, second)
+        assert "zinc" not in out and "Fluorescent dyes" in out
+
+    def test_different_points_are_kept(self):
+        first = "<ul>" + _point(890, self.ZINC) + "</ul>"
+        second = "<ul>" + _point(900, "Fluorescent dyes then showed tiny spots in younger eyes.") + "</ul>"
+        assert drop_repeats(first, second) == second
+
+    def test_same_words_far_apart_are_kept(self):
+        second = "<ul>" + _point(1500, self.ZINC) + "</ul>"
+        assert drop_repeats("<ul>" + _point(890, self.ZINC) + "</ul>", second) == second
+
+    def test_context_is_one_minute_each_side_without_own_text(self):
+        segs = [{"start": float(i * 10), "duration": 10.0, "text": f"w{i}"} for i in range(30)]
+        words = context_blocks(segs, 100, 200).split()
+        assert [w for w in words if w[0] == "w" and w[1:].isdigit()] == [f"w{i}" for i in (4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25)]
+
+    def test_markdown_bold_becomes_html(self):
+        assert strip_fences("<li>a **b c** d</li>") == "<li>a <strong>b c</strong> d</li>"
+
+
+class TestChapterText:
+    def test_text_before_first_marker_is_kept(self):
+        group = [{"title": "A", "start": 50, "end": 90}]
+        out = parse_chapter_group_output('<!-- CHAPTER: A --><!-- SUMMARY --><ul></ul><!-- /SUMMARY --><!-- TRANSCRIPT --><p>keep me</p><span id="t64" class="ts-anchor"></span>rest<!-- /TRANSCRIPT -->', group, "v")
+        assert "keep me" in out[0]["edited_paragraphs"][0]

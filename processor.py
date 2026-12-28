@@ -11,7 +11,7 @@ import requests
 import yaml
 import yt_dlp
 
-from windowed_summary import coverage_ratio, generate_windowed_summary, normalize_labels
+from windowed_summary import SPEAKER_RULE, context_blocks, coverage_ratio, generate_windowed_summary, normalize_labels, strip_fences
 
 
 # Credentials live in ~/.config/<service>/, one key per file. An
@@ -1090,6 +1090,8 @@ def process_chapter_group(video_id, group, segments, config, group_num, total_gr
         anchor_list.append(f"t{total_secs}")
     anchor_ids = ", ".join(anchor_list)
 
+    context = context_blocks(segments, group_segments[0]["start"], group_segments[-1]["start"] + 0.001)
+
     # Chapter listing
     chapter_listing = "\n".join(
         f'  Chapter: "{ch["title"]}" [{fmt_ts(int(ch["start"]))}]'
@@ -1104,7 +1106,7 @@ This chunk contains {len(group)} chapter(s):
 {chapter_listing}
 
 For EACH chapter, provide:
-1. A brief summary (3-5 bullet points as HTML <ul><li> list). Start every bullet with the timestamp of the RAW TRANSCRIPT line where that point is made, copied exactly as it appears there, e.g. <li>[12:34] key point</li>. Say who made the point only when the transcript makes that clear.
+1. A brief summary (3-5 bullet points as HTML <ul><li> list). Start every bullet with the timestamp of the RAW TRANSCRIPT line where that point is made, copied exactly as it appears there, e.g. <li>[12:34] key point</li>. {SPEAKER_RULE}
 2. The cleaned-up transcript as readable prose paragraphs
 
 Format your output EXACTLY like this for EACH chapter:
@@ -1128,9 +1130,10 @@ RULES for transcript editing:
    Format: <span id="t{{SECONDS}}" class="ts-anchor"></span> at the START of the nearest paragraph.
 6. Assign each anchor to the correct chapter based on its timestamp.
 7. This is group {group_num} of {total_groups}.
+8. Any CONTEXT sections after the raw transcript are only there so a summary bullet can complete a point that crosses the edge. Never copy them into the TRANSCRIPT section.
 
 RAW TRANSCRIPT:
-{raw_text}"""
+{raw_text}{context}"""
 
     content, usage = call_openrouter(
         config["model"],
@@ -1276,7 +1279,7 @@ REQUIREMENTS:
    Every source point above starts with the time it was made, e.g. [12:34, t=754s]. Use the time of the source point your bullet is based on. If you combine points, use the time of the first one. Never estimate a time.
 7. You may group very small adjacent chapters, but keep original titles visible.
 8. Be specific and faithful: state only what the source says, credit opinions to whoever voiced them, and add no judgement, praise or criticism of your own. Do not present a risk or an example as a recommendation.
-9. Do NOT include transcript dropdowns — they will be added automatically.
+9. Do NOT include transcript dropdowns — they will be added automatically. If two source points say the same thing, write it once. Keep speakers exactly as the source points give them; never add a name, he or she.
 10. Output ONLY HTML body content (no <html>, <head>, <body> tags).
 
 CRITICAL: Cover ALL chapters from beginning to end. Do not stop early."""
@@ -1291,7 +1294,7 @@ CRITICAL: Cover ALL chapters from beginning to end. Do not stop early."""
         progress_label="Assembling summary",
     )
 
-    content = normalize_labels(snap_bullet_times(content, sorted(source_times)))
+    content = normalize_labels(snap_bullet_times(strip_fences(content), sorted(source_times)))
 
     return content, usage
 

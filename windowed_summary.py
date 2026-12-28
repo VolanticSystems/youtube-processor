@@ -71,7 +71,74 @@ def window_transcript_text(segs, block_seconds=30):
     return "\n".join(lines)
 
 
-def build_window_prompt(video_id, lo, hi, body, context_hint="", is_last=False):
+OVERLAP_SECONDS = 60
+
+
+def context_blocks(segments, lo, hi, overlap=OVERLAP_SECONDS):
+    """Transcript just before and after a piece, so points that cross its edges can be completed."""
+    before = [s for s in segments if lo - overlap <= s["start"] < lo]
+    after = [s for s in segments if hi <= s["start"] < hi + overlap]
+    out = ""
+    if before:
+        out += ("\n\nCONTEXT BEFORE (the minute before the transcript above). If the transcript opens with "
+                "the end of a point that began here, make sure its result is stated, unless ALREADY "
+                "WRITTEN has it. Otherwise do not write this part up:\n" + window_transcript_text(before))
+    if after:
+        out += ("\n\nCONTEXT AFTER (the minute after the transcript above). If the last point, question or "
+                "finding in the transcript is completed here, your last bullet must include how it "
+                "ends, with any result or number given. Do not write up anything that starts here:\n" + window_transcript_text(after))
+    return out
+
+
+SPEAKER_RULE = (
+    "The captions do not label speakers; '>>' only marks a change of speaker. Name a person, or use he or she, "
+    "only when the text given here makes clear who is talking at that moment. Being mentioned, thanked or "
+    "introduced does not make someone the speaker. Otherwise write 'the speaker' or 'a participant', and "
+    "rephrase to avoid he, she, his and her."
+)
+
+BULLET = re.compile(r"<li>.*?</li>\s*", re.S)
+
+
+def _bullet_info(html):
+    t = re.search(r"[?&]t=(\d+)s", html)
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\[[\d:]+\]", " ", text).replace(",", "").lower()
+    words = {w[:6] for w in re.findall(r"[a-z]{4,}|\d+", text)} - _COMMON
+    return (int(t.group(1)) if t else None), words
+
+
+_COMMON = {w[:6] for w in (
+    "speaker says said that this with from have been were they their them than then when which while about "
+    "also into only more most some such would could should because people patient patients participant "
+    "describes explains reports argues notes adds sharon professor").split()}
+
+
+def previous_points(fragment, count=3):
+    """The last points of a finished piece, as plain text, for the next piece to continue from."""
+    points = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", b)).strip() for b in BULLET.findall(fragment)[-count:]]
+    if not points:
+        return ""
+    return ("\n\nALREADY WRITTEN (the summary's last points before this piece). Do not repeat them, even in other "
+            "words. Start with what comes next; add only a result they are missing:\n" + "\n".join(points))
+
+
+def drop_repeats(first, second, near=120, threshold=0.5):
+    """Remove from `second` any opening point that `first` already made just before the join."""
+    tail = [_bullet_info(b) for b in BULLET.findall(first)[-4:]]
+    for bullet in BULLET.findall(second)[:3]:
+        t, words = _bullet_info(bullet)
+        for t0, words0 in tail:
+            if t is None or t0 is None or abs(t - t0) > near or min(len(words), len(words0)) < 5:
+                continue
+            if len(words & words0) / min(len(words), len(words0)) >= threshold:
+                second = second.replace(bullet, "", 1)
+                break
+    # a section left without any points goes too
+    return re.sub(r"<h2>(?:(?!</h2>).)*</h2>\s*<ul>\s*</ul>\s*", "", second, flags=re.S)
+
+
+def build_window_prompt(video_id, lo, hi, body, context_hint="", is_last=False, context=""):
     hint = f"\nCONTEXT: {context_hint}\n" if context_hint else ""
     closing = (
         "\n- This is the final stretch of the video. If there is closing guidance "
@@ -81,7 +148,8 @@ def build_window_prompt(video_id, lo, hi, body, context_hint="", is_last=False):
     return f"""You are summarizing ONE EXCERPT of a longer video (ID: {video_id}).
 This excerpt covers minutes {int(lo)//60} to {int(hi)//60}.
 {hint}
-Summarize THIS EXCERPT ONLY. Do not speculate about content outside it.
+Summarize the TRANSCRIPT section only. Any CONTEXT sections are there so you can complete
+points that cross the edges. Do not speculate, and never mention excerpts, context or cut-offs.
 
 Transcript lines look like `[MM:SS] text`, where MM is TOTAL MINUTES and may
 exceed 59 (e.g. `[96:30]` means 96 minutes 30 seconds).
@@ -100,10 +168,11 @@ Rules:
 - Produce 2-3 <h2> sections, each followed by one <ul> of 3-5 <li> bullets.
 - Every <h2> and <li> carries a timestamp link matching where the point is made.
 - Be specific and substantive. Prefer concrete claims the speaker actually makes.
+- {SPEAKER_RULE}
 - Output ONLY the HTML fragment. No markdown fences, no preamble.{closing}
 
 TRANSCRIPT:
-{body}"""
+{body}{context}"""
 
 
 def build_intro_prompt(video_id, title, outline, context_hint="", transcript_excerpt="",
@@ -129,8 +198,8 @@ HARD RULES - these matter more than being interesting:
 - State ONLY what is supported by the outline and transcript below. Every tool,
   product, company, ticker symbol, technique and number you mention must appear
   in the source. Do not add plausible domain detail that "would fit".
-- Do not name a speaker, or say how many speakers there are, unless the source
-  makes it clear.
+- {SPEAKER_RULE}
+- Do not say how many speakers there are unless the source makes it clear.
 - If you have little to work with, write less. A short accurate paragraph is
   correct; an padded one is a defect.
 - Prefer the speaker's own framing over an impressive-sounding one.
@@ -178,6 +247,8 @@ def fix_mojibake(text):
 def strip_fences(text):
     text = re.sub(r'^\s*```(?:html)?\s*\n?', '', text)
     text = re.sub(r'\n?\s*```\s*$', '', text)
+    # models sometimes use markdown bold inside the HTML
+    text = re.sub(r'\*\*([^*<>\n]+?)\*\*', r'<strong>\1</strong>', text)
     return text.strip()
 
 
@@ -272,6 +343,8 @@ def generate_windowed_summary(video_id, title, segments, config, call_llm,
         prompt = build_window_prompt(
             video_id, lo, hi, window_transcript_text(segs),
             context_hint, is_last=(i == len(windows) - 1),
+            context=context_blocks(segments, segs[0]["start"], segs[-1]["start"] + 0.001)
+            + (previous_points(fragments[-1]) if fragments else ""),
         )
         content, usage = call_llm(
             [{"role": "user", "content": prompt}],
@@ -281,7 +354,8 @@ def generate_windowed_summary(video_id, title, segments, config, call_llm,
         )
         total_in += usage.get("prompt_tokens", 0)
         total_out += usage.get("completion_tokens", 0)
-        fragments.append(strip_fences(content))
+        content = strip_fences(content)
+        fragments.append(drop_repeats(fragments[-1], content) if fragments else content)
 
     body = fix_mojibake(normalize_labels("\n\n".join(fragments)))
 
