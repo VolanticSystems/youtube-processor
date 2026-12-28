@@ -138,10 +138,10 @@ def _check_dependencies():
     api_key = get_api_key()
     if api_key:
         masked = api_key[:4] + "..." + api_key[-4:]
-        source = "environment" if os.environ.get("OPENROUTER_API_KEY", "").strip() else "~/.config/openrouter/api_key.txt"
+        source = "environment" if os.environ.get("OPENROUTER_API_KEY", "").strip() else "~/.config/openrouter/youtube_processor_key.txt"
         checks.append({"name": "OPENROUTER_API_KEY", "status": "ok", "version": masked, "note": f"API key for AI model access (from {source})"})
     else:
-        checks.append({"name": "OPENROUTER_API_KEY", "status": "missing", "version": "", "note": "Put the key in ~/.config/openrouter/api_key.txt"})
+        checks.append({"name": "OPENROUTER_API_KEY", "status": "missing", "version": "", "note": "Put the key in ~/.config/openrouter/youtube_processor_key.txt"})
 
     py_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     checks.append({"name": "Python", "status": "ok", "version": py_version, "note": sys.executable})

@@ -72,15 +72,15 @@ Local processing is optional. If you only ever process public YouTube URLs, none
 
 ## Configuration
 
-Copy `config.yaml` and adjust the model and library location as needed. The following environment variables are honored:
+Adjust the model, its thinking level and the library location in `config.yaml`. The following environment variables are honored:
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENROUTER_API_KEY` | LLM access. Required. |
+| `OPENROUTER_API_KEY` | LLM access. Required, unless the key is in `~/.config/openrouter/youtube_processor_key.txt`. The variable wins if both are set. |
 | `HF_TOKEN` | HuggingFace token with read access. Only required for speaker diarization on local videos; you must also accept the `pyannote/speaker-diarization-3.1` terms on huggingface.co. |
 | `SOCKS5_PROXIES` | Comma-separated list of full SOCKS5 proxy URLs, e.g. `socks5://user:pass@host1.example.com:1080,socks5://user:pass@host2.example.com:1080`. If unset, requests go direct. |
 
-No credentials are stored in this repository or in the config file. The service reads them from the environment at startup.
+No credentials are stored in this repository or in the config file. They are read at runtime from the environment or from the key file above.
 
 ## Status
 

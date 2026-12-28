@@ -1,5 +1,9 @@
 # YouTube Processor Configuration
-model: deepseek/deepseek-v3.2
+model: mistralai/mistral-5-flash
+# Thinking level (low, high or max). Remove this line for models that do not think.
+thinking_effort: low
+# Extra output tokens so thinking cannot cut an answer off. Only tokens used are billed.
+thinking_room_tokens: 40000
 chunk_minutes: 10
 max_summary_tokens: 32000
 max_clean_tokens: 6000

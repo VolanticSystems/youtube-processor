@@ -1,30 +1,40 @@
-# Virtual environment
-venv/
+# Credentials: never commit these
+.env
+.env.*
+*.key
+*.pem
+*_key.txt
+api_key*.txt
+credentials*
+secrets*
 
-# Library data (video files, transcripts, summaries)
+# Library data (videos, transcripts, summaries)
 library/
+*.mp4
+*.vtt
 
-# WinSW binary, config (contains API key), and logs
-youtube-processor-service.exe
-youtube-processor-service.xml
-youtube-processor-service.out.log
-youtube-processor-service.err.log
-youtube-processor-service.wrapper.log
+# Windows service wrapper, its local config and logs
+youtube-processor-service.*
+*.log
 
 # Python
+venv/
+.venv/
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
-# Prototyping / scratch
-prototyping/
-turds/
-chapters/
+# Local tools
+.claude/
 
-# Benchmark temp files
-benchmark_*.html
-
-# Batch run logs
-batch_output.log
+# Reports and experiments
 audit_report.json
 review_worklist.json
+benchmark_*.html
+prototyping/
+chapters/
+
+# Scratch files
+temp/*
+!temp/README.md

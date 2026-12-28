@@ -11,17 +11,17 @@ import requests
 import yaml
 import yt_dlp
 
-from windowed_summary import coverage_ratio, generate_windowed_summary
+from windowed_summary import coverage_ratio, generate_windowed_summary, normalize_labels
 
 
-# Credentials live in ~/.config/<service>/api_key.txt, one per file. An
+# Credentials live in ~/.config/<service>/, one key per file. An
 # environment variable of the same name wins if set, so a single run can be
 # pointed at a different key without editing anything.
 #
 # Deliberately NOT read from .bashrc: that is sourced only by interactive login
 # shells, so tool-invoked commands, background jobs and this app's Windows
 # service never see the export.
-API_KEY_FILE = Path.home() / ".config" / "openrouter" / "api_key.txt"
+API_KEY_FILE = Path.home() / ".config" / "openrouter" / "youtube_processor_key.txt"
 
 
 def get_api_key():
@@ -611,6 +611,8 @@ def log_api_call(model, purpose, video_id, usage, pricing):
         "video_id": video_id,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "cost": usage.get("cost"),
+        "generation_id": usage.get("generation_id"),
     }
 
     if pricing:
@@ -630,7 +632,8 @@ def log_api_call(model, purpose, video_id, usage, pricing):
 def _is_retryable_error(error_str):
     """Check if an API error is a transient provider issue worth retrying."""
     retryable = ["502", "503", "provider_unavailable", "Network connection lost",
-                 "connection reset", "Connection reset", "RemoteDisconnected"]
+                 "connection reset", "Connection reset", "RemoteDisconnected",
+                 "cut off at the length limit", "returned empty response"]
     return any(r in error_str for r in retryable)
 
 
@@ -640,9 +643,18 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
     api_key = get_api_key()
     if not api_key:
         raise ValueError(
-            "No OpenRouter API key. Put it in ~/.config/openrouter/api_key.txt "
+            "No OpenRouter API key. Put it in ~/.config/openrouter/youtube_processor_key.txt "
             "or set OPENROUTER_API_KEY."
         )
+
+    # Models that think before answering spend that thinking out of max_tokens, so
+    # they get extra room on top of the caller's limit. Only tokens used are billed.
+    config = load_config()
+    request_body = {"model": model, "messages": messages, "max_tokens": max_tokens,
+                    "stream": True, "usage": {"include": True}}
+    if config.get("thinking_effort"):
+        request_body["reasoning"] = {"effort": config["thinking_effort"]}
+        request_body["max_tokens"] += int(config.get("thinking_room_tokens", 0))
 
     label = progress_label or purpose or "API call"
     max_retries = 3
@@ -659,11 +671,16 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
+                    "HTTP-Referer": "https://youtube-processor.local",
+                    "X-OpenRouter-Title": "youtube-processor",
                 },
-                json={"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True},
+                json=request_body,
                 timeout=(15, timeout),
                 stream=True,
             )
+
+            # The stream does not declare a charset, and requests would assume latin-1.
+            response.encoding = "utf-8"
 
             if response.status_code != 200:
                 try:
@@ -678,6 +695,10 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
 
             content_parts = []
             token_count = 0
+            finish_reason = None
+            real_usage = {}
+            generation_id = None
+            thinking_shown = False
             last_token_time = time.time()
             stall_limit = 60
 
@@ -696,7 +717,16 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                                 last_error = RuntimeError(f"OpenRouter stream error: {chunk['error']}")
                                 raise last_error  # break out to retry loop
                             raise RuntimeError(f"OpenRouter stream error: {chunk['error']}")
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
+                        generation_id = chunk.get("id") or generation_id
+                        real_usage = chunk.get("usage") or real_usage
+                        choice = (chunk.get("choices") or [{}])[0]
+                        finish_reason = choice.get("finish_reason") or finish_reason
+                        delta = choice.get("delta", {})
+                        if delta.get("reasoning"):
+                            last_token_time = time.time()
+                            if progress_callback and not thinking_shown:
+                                progress_callback(f"{label} (thinking)")
+                                thinking_shown = True
                         text = delta.get("content", "")
                         if text:
                             content_parts.append(text)
@@ -714,6 +744,8 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                     )
 
             content = "".join(content_parts)
+            if finish_reason == "length":
+                raise RuntimeError(f"Answer cut off at the length limit for {purpose}")
             if not content.strip():
                 raise RuntimeError(f"OpenRouter returned empty response for {purpose}")
 
@@ -723,7 +755,12 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
             est_output_tokens = int(token_count / 0.75)
             prompt_text = "".join(m.get("content", "") for m in messages)
             est_input_tokens = int(len(prompt_text.split()) / 0.75)
-            usage = {"prompt_tokens": est_input_tokens, "completion_tokens": est_output_tokens}
+            usage = {
+                "prompt_tokens": real_usage.get("prompt_tokens") or est_input_tokens,
+                "completion_tokens": real_usage.get("completion_tokens") or est_output_tokens,
+                "cost": real_usage.get("cost"),
+                "generation_id": generation_id,
+            }
 
             pricing = get_pricing(model)
             log_api_call(model, purpose, video_id, usage, pricing)
@@ -775,7 +812,7 @@ Below is the timestamped transcript. Your job is to produce a HIERARCHICAL HTML 
 
 6. Output ONLY the HTML body content (no <html>, <head>, or <body> tags).
 
-7. Keep the summary insightful and opinionated — highlight what's surprising, controversial, or especially useful. Don't just list topics blandly.
+7. Be specific and faithful: state only what the source says, credit opinions to whoever voiced them, and add no judgement, praise or criticism of your own. Do not present a risk or an example as a recommendation.
 
 8. CRITICAL: You MUST cover the ENTIRE video from beginning to end. Do not stop partway through. Every major topic shift should get its own section.
 
@@ -1067,7 +1104,7 @@ This chunk contains {len(group)} chapter(s):
 {chapter_listing}
 
 For EACH chapter, provide:
-1. A brief summary (3-5 bullet points as HTML <ul><li> list)
+1. A brief summary (3-5 bullet points as HTML <ul><li> list). Start every bullet with the timestamp of the RAW TRANSCRIPT line where that point is made, copied exactly as it appears there, e.g. <li>[12:34] key point</li>. Say who made the point only when the transcript makes that clear.
 2. The cleaned-up transcript as readable prose paragraphs
 
 Format your output EXACTLY like this for EACH chapter:
@@ -1075,7 +1112,7 @@ Format your output EXACTLY like this for EACH chapter:
 <!-- CHAPTER: exact chapter title here -->
 <!-- SUMMARY -->
 <ul>
-<li>key point</li>
+<li>[M:SS] key point</li>
 </ul>
 <!-- /SUMMARY -->
 <!-- TRANSCRIPT -->
@@ -1138,7 +1175,10 @@ def parse_chapter_group_output(content, group, video_id):
         # Post-process transcript into clean <p id="tXXX"> blocks
         edited_paragraphs = []
         t_parts = re.split(r'(<span id="t\d+" class="ts-anchor"></span>)', transcript_raw)
-        current_id = None
+        # A chapter can start between two anchors. Text before its first anchor
+        # belongs to the chapter start; without an ID it would be dropped.
+        ch_index = (i - 1) // 2
+        current_id = f't{int(group[ch_index]["start"])}' if ch_index < len(group) else None
 
         for part in t_parts:
             span_match = re.match(r'<span id="(t\d+)" class="ts-anchor"></span>', part)
@@ -1183,15 +1223,38 @@ def parse_chapter_group_output(content, group, video_id):
     return results
 
 
+def _label_seconds(label):
+    """'1:02:03' or '62:03' -> seconds."""
+    secs = 0
+    for part in label.split(":"):
+        secs = secs * 60 + int(part)
+    return secs
+
+
+def snap_bullet_times(html, source_times):
+    """Move any bullet link that is not at a recorded time to the nearest recorded one."""
+    if not source_times:
+        return html
+
+    def fix(m):
+        t = int(m.group(2))
+        return m.group(1) + str(min(source_times, key=lambda x: abs(x - t))) + "s"
+    return re.sub(r'(<li>\s*<a href="[^"]*[?&]t=)(\d+)s', fix, html)
+
+
 def assemble_summary(video_id, all_chapter_data, config, progress_callback=None, context_hint=""):
     """Lightweight summary assembly from pre-generated chapter summaries."""
 
     hint_block = f"\nCONTEXT NOTE: {context_hint}\n" if context_hint else ""
 
     chapter_lines = []
+    source_times = set()
     for ch in all_chapter_data:
-        ts = fmt_ts(int(ch["start"]))
+        ts = f'{fmt_ts(int(ch["start"]))} to {fmt_ts(int(ch["end"]))}, t={int(ch["start"])}s to t={int(ch["end"])}s'
         summary_text = re.sub(r'</?[^>]+>', '', ch.get("summary", "")).strip()
+        source_times.update(_label_seconds(x) for x in re.findall(r'\[(\d+(?::\d{2}){1,2})\]', summary_text))
+        summary_text = re.sub(r'\[(\d+(?::\d{2}){1,2})\]',
+                              lambda m: f'[{m.group(1)}, t={_label_seconds(m.group(1))}s]', summary_text)
         chapter_lines.append(f'[{ts}] {ch["title"]}\n{summary_text}')
 
     chapters_input = "\n\n".join(chapter_lines)
@@ -1210,9 +1273,9 @@ REQUIREMENTS:
    <h2>Original Title <a href="https://www.youtube.com/watch?v={video_id}&t=XXXs" target="yt-player">[MM:SS]</a> <span style="font-weight: normal; font-style: italic; font-size: 0.75em; color: #666;">— your brief note</span></h2>
 6. Under each <h2>, produce 3-5 <li> items. Each <li> MUST start with its own timestamp link in the same format, pointing at the moment in the source transcript where that specific point is discussed:
    <li><a href="https://www.youtube.com/watch?v={video_id}&t=XXXs" target="yt-player">[MM:SS]</a> Your insight or point about this bullet.</li>
-   Pick each bullet's timestamp from within the chapter's time range, at the moment that specific point is actually made.
+   Every source point above starts with the time it was made, e.g. [12:34, t=754s]. Use the time of the source point your bullet is based on. If you combine points, use the time of the first one. Never estimate a time.
 7. You may group very small adjacent chapters, but keep original titles visible.
-8. Be insightful and opinionated — highlight surprises, controversies, key insights.
+8. Be specific and faithful: state only what the source says, credit opinions to whoever voiced them, and add no judgement, praise or criticism of your own. Do not present a risk or an example as a recommendation.
 9. Do NOT include transcript dropdowns — they will be added automatically.
 10. Output ONLY HTML body content (no <html>, <head>, <body> tags).
 
@@ -1228,9 +1291,27 @@ CRITICAL: Cover ALL chapters from beginning to end. Do not stop early."""
         progress_label="Assembling summary",
     )
 
-    content = re.sub(r'\[0(\d:\d{2}:\d{2})\]', r'[\1]', content)
+    content = normalize_labels(snap_bullet_times(content, sorted(source_times)))
 
     return content, usage
+
+
+def snap_transcript_links(summary_html, edited_html, raw_html):
+    """Point each 'read full transcript' link at the last marker at or before its time.
+
+    The links use section start times, but the transcript pages only have a marker
+    about every 30 seconds, so most would otherwise open at the top of the page.
+    """
+    for name, page in (("transcript_edited", edited_html), ("transcript_full", raw_html)):
+        marks = sorted({int(x) for x in re.findall(r'id="t(\d+)"', page)})
+        if not marks:
+            continue
+
+        def fix(m):
+            t = int(m.group(2))
+            return m.group(1) + str(max((x for x in marks if x <= t), default=marks[0])) + '"'
+        summary_html = re.sub(r'(href="' + name + r'[^"]*#t)(\d+)"', fix, summary_html)
+    return summary_html
 
 
 def insert_transcript_dropdowns(summary_content, all_chapter_data, segments, video_id, safe_title=""):
@@ -2042,6 +2123,7 @@ def process_video(video_id, progress_callback=None, context_hint="", category=""
     cost_str = f"~${est_cost:.3f}"
 
     # Save summary HTML
+    summary_content = snap_transcript_links(summary_content, edited_html, raw_html)
     summary_html = wrap_summary_html(title, summary_content, video_id, duration_str, cost_str)
     if upload_date:
         date_tag = f'<p style="color: #888; font-size: 0.9em; margin-top: -8px;">Uploaded: {upload_date}</p>'
