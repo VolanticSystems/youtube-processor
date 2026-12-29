@@ -400,7 +400,7 @@ def generate_translated_vtt(transcript_json_path, vtt_output_path, progress_call
             lines.append(f"[{j}] {seg['text']}")
         text_block = "\n".join(lines)
 
-        prompt = f"""Translate the following Dutch subtitle lines to English. Maintain the [N] index prefix on each line exactly as shown. Translate accurately, preserving medical and technical terminology. IMPORTANT: Do NOT translate or alter these terms: {PROTECTED_TERMS}. Output ONLY the translated lines, nothing else.
+        prompt = f"""Translate the following Dutch subtitle lines to English. Maintain the [N] index prefix on each line exactly as shown. Translate accurately, preserving technical and specialist terminology. IMPORTANT: Do NOT translate or alter these terms: {PROTECTED_TERMS}. Output ONLY the translated lines, nothing else.
 
 {text_block}"""
 
@@ -461,7 +461,7 @@ def generate_translated_vtt(transcript_json_path, vtt_output_path, progress_call
         prompt = f"""Below are Dutch subtitle lines (NL) paired with their English translations (EN). Review and fix the English translations:
 - Fix any lines that remained in Dutch or are partially untranslated
 - Fix grammatical errors and incomplete sentences
-- Ensure medical terminology is accurate
+- Ensure specialist terminology is accurate
 - Do NOT alter these terms: {PROTECTED_TERMS}
 - Keep translations natural and readable as subtitles
 - Maintain the [N] index prefix
@@ -1615,7 +1615,7 @@ def make_unique_dir(parent, name):
 def _ensure_cuda_dlls():
     """Add nvidia pip package DLL paths to Windows DLL search directories."""
     import os
-    # Force only RTX 3060 Ti (GPU 0), hide Quadro P620 which is incompatible with cuDNN
+    # Use GPU 0 only; change this if it is not your CUDA card.
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     site_packages = Path(__file__).parent / "venv" / "Lib" / "site-packages" / "nvidia"
     if site_packages.exists():

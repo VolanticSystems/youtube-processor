@@ -11,8 +11,8 @@ output_dir: ./library
 port: 5000
 
 # Comma-separated domain vocabulary that must survive translation verbatim.
-# Populate with acronyms, product names, molecule names, gene symbols, etc.
-# Example (biotech): "PPARG, siRNA, IC50, mRNA, PBMC, ELISA"
-# Example (legal):   "SCOTUS, FRCP, Sarbanes-Oxley, mens rea, res judicata"
+# Populate with acronyms, product names and other terms of art.
+# Example (software): "Kubernetes, OAuth, gRPC, PostgreSQL"
+# Example (legal):    "SCOTUS, FRCP, Sarbanes-Oxley, mens rea, res judicata"
 # Leave empty to disable term protection.
 protected_terms: ""

@@ -1,91 +1,135 @@
 # YouTube Processor
 
-Turn long-form video content (lectures, patient meetings, panel discussions, interviews) into navigable, source-linked English study material, whether the video is in English, Dutch, or any language the underlying models cover.
+Turns long videos (lectures, interviews, panel discussions, meetings) into study material you can navigate: a structured summary in which every point links to the moment it was made, plus a clean, readable transcript.
 
-## What it does
+It runs on your own machine as a small web app. Paste a YouTube link, and the result is saved to a library of ordinary files on disk.
 
-Point it at a YouTube URL or drop in a local `.mp4`. What comes back is a small library of self-contained artifacts per video:
+## What you get
 
-- A hierarchical **HTML summary** with section headings and bullet points, each anchored to a click-through timestamp in the source video.
-- **English subtitles** (WebVTT) that play in any modern browser's video element, produced by an overlap-and-cleanup translation pass tuned to preserve domain-specific terminology.
-- A **cleaned, timestamped transcript** alongside the raw one, both English and the original language when they differ.
-- A **downloadable, standalone summary** stripped of local-server dependencies, suitable for sharing to someone who does not have the app installed.
-- A local video **player page** that jumps to any timestamp in the summary and shows the English subtitle track by default for non-English source material.
+For each video:
 
-Everything lives on disk in a human-readable folder tree (`library/{Category}/{Title} [{id}]/`), so nothing is trapped inside a database.
+- **A summary** with sections and bullet points. Every one carries a timestamp that opens the video at that moment.
+- **A cleaned-up transcript**, with filler words removed and paragraphs added, next to the unedited original.
+- **A player page** for the downloaded video, with English subtitles. Clicking a timestamp in the summary jumps the player to it.
+- **A shareable copy** of the summary: one HTML file that works without the app.
 
-## Why it exists
+## Quick start
 
-The best material on many niche topics is a two-hour panel or an academic lecture recorded on someone's Zoom. YouTube's own auto-translation is workable for casual viewing and unusable for anything where terminology matters. Standalone Whisper is fantastic at what it does but gives you a wall of text, not something you can navigate. Off-the-shelf "summarize this video" tools produce a paragraph and lose the timestamps.
+You need:
 
-This project pushes each of those pieces to a level where the output is worth keeping: transcription runs locally on a consumer GPU, the summarization step keeps clickable timestamp anchors on every heading and bullet, subtitle translation goes through two overlapping passes and a same-language cleanup so domain terms are not mangled, and the whole thing runs as a Windows service so the library is a bookmark, not a batch job.
+- Python 3.12
+- [ffmpeg](https://ffmpeg.org/) and [Node.js](https://nodejs.org/) on your `PATH`
+- Firefox, signed in to YouTube. The app reads its cookies, because YouTube often refuses anonymous requests.
+- An [OpenRouter](https://openrouter.ai/) API key. Processing a video makes paid calls to a language model.
 
-## Pipeline
+```
+git clone https://github.com/VolanticSystems/youtube-processor.git
+cd youtube-processor
+python -m venv venv
+```
 
-Two entry paths converge on the same output shape.
+Activate the environment with `venv\Scripts\activate` on Windows, or `source venv/bin/activate` elsewhere. Then:
 
-**YouTube path**
+```
+pip install -r requirements.txt
+```
 
-1. `yt-dlp` fetches metadata, chapters, and auto-caption tracks. If YouTube's anti-bot check flags the current IP, the request is retried across a rotation of SOCKS5 proxies until one succeeds.
-2. The video's auto-captions are parsed into `{start, duration, text}` segments.
-3. If the video has ≥3 real chapters starting near t=0, the chapter-based summarization flow runs. Otherwise the flow that chunks the transcript directly runs. Either way the LLM prompt includes clickable YouTube deep-links (`?t=Ns`) on every heading and bullet.
-4. For non-English source, an English subtitle track is generated (see "Translation" below). For English source, subtitles are produced by direct segment-to-VTT conversion; no LLM cost.
-5. The mp4 is fetched at up to 1080p on demand, saved next to the summary.
+Save your API key as the only line in this file, inside your home folder:
 
-**Local video path**
+```
+.config/openrouter/youtube_processor_key.txt
+```
 
-1. The source `.mp4` is copied into the library. Whisper `large-v3-turbo` transcribes on CUDA (the model is released from VRAM before the next step so a 8GB card can hold both).
-2. `pyannote.audio` runs speaker diarization on the same audio; each transcript segment gets a `SPEAKER_N` tag by timestamp overlap.
-3. Summarization uses the same chunked flow as the YouTube path, with speaker context in the prompt so headings and bullets can attribute claims when it helps.
-4. English subtitles are generated with speaker labels shown when the speaker changes.
+Start the app and open <http://localhost:5000>:
 
-Both paths land at `library/{Category}/{Title} [{id}]/` with the same set of files.
+```
+python app.py
+```
 
-## Translation, tuned for material that matters
+The Settings page shows whether the key and ffmpeg were found.
 
-Long-form video sub-translation is where most tools quietly fall apart. The failure modes are: cues that stack and desync when the model splits sentences differently than the source; hallucinated substitutions in the middle of a passage; and confident mistranslation of domain vocabulary. Three deliberate choices address each:
+The app is developed and used on Windows. It has not been tested on macOS or Linux.
 
-- **Overlapping chunks.** Every subtitle segment is translated inside two chunks with different neighbors, so no single boundary in the source becomes a boundary in the translation.
-- **Same-language cleanup pass.** A second LLM call takes the merged English and the original as input and reconciles them into a coherent whole. This catches lines that stayed in the source language, patched-together grammar, and drifted phrasing.
-- **Terminology protection.** The prompt names domain-specific tokens that must survive translation verbatim (protein and molecule names, gene symbols, clinical acronyms). These are extended per-project via `context_hint`.
+## How it works
 
-For English-source video, none of this runs. Subtitles are generated directly from the transcript segments as WebVTT, timestamps preserved exactly, no round-trip cost.
+1. **Fetch.** `yt-dlp` gets the video's details, chapters and captions.
+2. **Split.** If the author provided at least three chapters, starting within the first minute, the summary follows them. Otherwise the transcript is cut into 15-minute pieces.
+3. **Summarize.** A language model works through one piece at a time.
+4. **Join.** Each piece also sees a minute of transcript on either side and the last points already written, so a thought that crosses a boundary is finished once, not lost or repeated.
+5. **Overview.** A final pass writes the introduction from the finished sections and the opening of the transcript.
 
-## Architecture
+### Why it works in pieces
 
-- **Backend**: Flask, single process, run as a Windows service (WinSW) so it starts at boot and survives reboots.
-- **Frontend**: server-rendered HTML with progressive-enhancement JavaScript, no build step. A React + Ant Design rebuild is planned for the browsing UI; the current UI is deliberately simple to keep the surface small.
-- **Storage**: plain files on disk. The library is a folder tree; each video is a folder with a `meta.json` and a handful of HTML/JSON/VTT/MP4 files. `git`, backup, and file-explorer usage all work as expected.
-- **Concurrency**: multiple videos process in parallel via background threads. Local-video work serializes on the GPU (Whisper + pyannote) because one CUDA card, one job at a time.
-- **Networking**: SOCKS5 proxy rotation is optional and off by default. When configured, the same rotation applies to metadata fetch, subtitle download, and video download, and rotates on 429/bot-check/sign-in errors.
+Given a two-hour transcript in one go, a model tends to write what looks like a complete summary and stop, leaving the end of the video out. Working in pieces makes full coverage a property of the design instead of something to hope for.
 
-## Requirements
+The same thinking applies elsewhere. Whatever can be done reliably in code is not left to the model:
 
-Local processing is optional. If you only ever process public YouTube URLs, none of the GPU stack is needed.
+- Timestamp labels are calculated from the link they belong to.
+- Transcript excerpts are quoted from the transcript, not written again.
+- An answer is accepted only if the model finished it. One that was cut off is retried, never saved as if it were whole.
 
-- Python 3.12+ (venv recommended)
-- `ffmpeg` on the `PATH` (used by yt-dlp for muxing and for local audio decoding)
-- Firefox with a logged-in YouTube session (yt-dlp reads its cookie store to defeat the "prove you are human" wall on public videos)
-- Node.js on the `PATH` (yt-dlp's `n`-challenge solver runs in a Node runtime)
-- For local video transcription: CUDA-capable GPU with ≥8 GB VRAM, `faster-whisper`, and `pyannote.audio` with a HuggingFace access token
-- An OpenRouter API key (or equivalent) for the summarization/translation LLM calls
+### Limits
+
+The summaries are written by a language model working from captions. Captions contain mistakes and do not say who is speaking, so names, technical terms and attributions can be wrong. When something matters, follow the timestamp and listen.
+
+## Other languages and local recordings
+
+The web page handles YouTube videos with English captions. Two more routes are available from Python.
+
+**Dutch videos** are summarized in English and given translated English subtitles. The translation is written specifically for Dutch.
+
+```python
+from processor import process_video
+process_video("VIDEO_ID", source_lang="nl")
+```
+
+**Your own recordings** are transcribed on your machine with Whisper, and `pyannote.audio` tells the voices apart. The transcript is then sent to the language model like any other.
+
+```python
+from processor import process_local_video
+process_local_video("talk.mp4", "Title of the talk", source_lang="en")
+```
+
+This route needs an NVIDIA card with about 8 GB of memory, a [CUDA build of PyTorch](https://pytorch.org/get-started/locally/), and:
+
+```
+pip install faster-whisper pyannote.audio
+```
+
+To tell voices apart, accept the terms of [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1) and set `HF_TOKEN`. Without it, the recording is still transcribed and summarized.
 
 ## Configuration
 
-Adjust the model, its thinking level and the library location in `config.yaml`. The following environment variables are honored:
+`config.yaml` holds the model, its thinking level, the library folder and the port.
 
-| Variable | Purpose |
+| Environment variable | Purpose |
 | --- | --- |
-| `OPENROUTER_API_KEY` | LLM access. Required, unless the key is in `~/.config/openrouter/youtube_processor_key.txt`. The variable wins if both are set. |
-| `HF_TOKEN` | HuggingFace token with read access. Only required for speaker diarization on local videos; you must also accept the `pyannote/speaker-diarization-3.1` terms on huggingface.co. |
-| `SOCKS5_PROXIES` | Comma-separated list of full SOCKS5 proxy URLs, e.g. `socks5://user:pass@host1.example.com:1080,socks5://user:pass@host2.example.com:1080`. If unset, requests go direct. |
+| `OPENROUTER_API_KEY` | The API key. Used instead of the key file if set. |
+| `HF_TOKEN` | HuggingFace token, only for telling voices apart in local recordings. |
+| `SOCKS5_PROXIES` | Optional. Comma-separated proxies such as `socks5://user:pass@host1.example.com:1080`. The app moves to the next one when YouTube blocks a request. |
 
-No credentials are stored in this repository or in the config file. They are read at runtime from the environment or from the key file above.
+Keys and tokens are read when needed and never stored in this folder.
 
-## Status
+## Where things are
 
-This is a working tool used daily against a real library, not a demo. It is also a **portfolio project by [Volantic Systems](https://github.com/VolanticSystems)** demonstrating how a small, sharp integration of open-source components produces something that off-the-shelf tools cannot. Public issues and pull requests are welcome.
+Each video has its own folder, `library/<category>/<title> [<id>]/`, containing HTML, JSON, subtitles and the video. There is no database, so ordinary backups and file searches work.
+
+| File | Role |
+| --- | --- |
+| `app.py` | Web pages and background jobs |
+| `processor.py` | Fetching, transcription, translation and model calls |
+| `windowed_summary.py` | Splitting, summarizing and joining the pieces |
+| `share_export.py` | The shareable copy |
+| `audit_library.py` | Checks every summary for broken links, bad timestamps and damaged text |
+| `fix_mechanical.py`, `rebuild_summaries.py` | Repair what the audit finds |
+
+To run the tests:
+
+```
+pip install pytest
+python -m pytest
+```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Made by [Volantic Systems](https://github.com/VolanticSystems).

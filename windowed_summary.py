@@ -116,8 +116,8 @@ def _bullet_info(html):
 
 _COMMON = {w[:6] for w in (
     "speaker says said that this with from have been were they their them than then when which while about "
-    "also into only more most some such would could should because people patient patients participant "
-    "describes explains reports argues notes adds sharon professor").split()}
+    "also into only more most some such would could should because people participant "
+    "describes explains reports argues notes adds").split()}
 
 
 def previous_points(fragment, count=3):

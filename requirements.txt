@@ -1,0 +1,6 @@
+# Direct dependencies for processing YouTube videos.
+# Local recordings need a few more; see README.md.
+Flask>=3.0
+PyYAML>=6.0
+requests>=2.32
+yt-dlp[default]>=2026.1.1
