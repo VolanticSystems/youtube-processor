@@ -104,7 +104,6 @@ def _check_dependencies():
         "yaml": ("PyYAML", "Config file parsing"),
         "requests": ("Requests", "HTTP client for API calls"),
         "yt_dlp": ("yt-dlp", "YouTube video/metadata downloader"),
-        "youtube_transcript_api": ("youtube-transcript-api", "Transcript fetching"),
     }
     for mod_name, (display_name, note) in modules.items():
         try:

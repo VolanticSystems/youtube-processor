@@ -1,8 +1,12 @@
 # YouTube Processor
 
+[![tests](https://github.com/VolanticSystems/youtube-processor/actions/workflows/tests.yml/badge.svg)](https://github.com/VolanticSystems/youtube-processor/actions/workflows/tests.yml)
+
 Turns long videos (lectures, interviews, panel discussions, meetings) into study material you can navigate: a structured summary in which every point links to the moment it was made, plus a clean, readable transcript.
 
 It runs on your own machine as a small web app. Paste a YouTube link, and the result is saved to a library of ordinary files on disk.
+
+![The library page, with a box for a YouTube link and the processed videos by category](docs/library.png)
 
 ## What you get
 
@@ -12,6 +16,8 @@ For each video:
 - **A cleaned-up transcript**, with filler words removed and paragraphs added, next to the unedited original.
 - **A player page** for the downloaded video, with English subtitles. Clicking a timestamp in the summary jumps the player to it.
 - **A shareable copy** of the summary: one HTML file that works without the app.
+
+![The top of a finished summary, with an overview and linked timestamps](docs/summary.png)
 
 ## Quick start
 
