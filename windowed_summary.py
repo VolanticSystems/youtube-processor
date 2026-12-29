@@ -190,6 +190,8 @@ Rules:
 - LABEL = [M:SS] when total minutes < 60, else [H:MM:SS].
   Example: 96m30s -> t=5790s and label [1:36:30].
 - Produce 2-3 <h2> sections, each followed by one <ul> of 3-5 <li> bullets.
+- Keep strict time order: each section covers one continuous stretch, and no bullet
+  is earlier than the one before it, also from one section to the next.
 - Every <h2> and <li> carries a timestamp link matching where the point is made.
 - Be specific and substantive. Prefer concrete claims the speaker actually makes.
 - {SPEAKER_RULE}
@@ -210,16 +212,18 @@ def build_intro_prompt(video_id, title, outline, context_hint="", transcript_exc
             "support a multi-step workflow description or a list of themes. Write ONE "
             "short paragraph. Do not pad.\n"
         )
-    return f"""Below is the section outline and the opening transcript of a video
+    return f"""Below are the finished summary points and the opening transcript of a video
 titled "{title}" ({mins} minutes long).
 {hint}{brevity}
 Write the opening of the summary page:
 
 1. An <h1> giving a plain, accurate title for this video.
-2. Then 1-3 <p> paragraphs describing what the video covers.
+2. Then 1-3 <p> paragraphs describing what the WHOLE video covers, from beginning
+   to end. Give the main findings and conclusions, wherever in the video they come.
+   The opening transcript only shows how it starts; do not dwell on it.
 
 HARD RULES - these matter more than being interesting:
-- State ONLY what is supported by the outline and transcript below. Every tool,
+- State ONLY what is supported by the points and transcript below. Every tool,
   product, company, ticker symbol, technique and number you mention must appear
   in the source. Do not add plausible domain detail that "would fit".
 - {SPEAKER_RULE}
@@ -231,7 +235,7 @@ HARD RULES - these matter more than being interesting:
 Output ONLY the <h1> and <p> tags. No markdown fences, no section headings,
 no commentary.
 
-SECTION OUTLINE:
+SUMMARY POINTS:
 {outline}
 
 TRANSCRIPT (opening):
@@ -273,6 +277,8 @@ def strip_fences(text):
     text = re.sub(r'\n?\s*```\s*$', '', text)
     # models sometimes use markdown bold inside the HTML
     text = re.sub(r'(?<![\w*])\*\*(?=\S)([^*<>\n]+?)(?<=\S)\*\*(?![\w*])', r'<strong>\1</strong>', text)
+    # and what is left of a pair that was never closed
+    text = re.sub(r'(?<![\w*])\*\*(?!\*)|(?<!\*)\*\*(?![\w*])', '', text)
     return text.strip()
 
 
@@ -383,10 +389,11 @@ def generate_windowed_summary(video_id, title, segments, config, call_llm,
 
     body = fix_mojibake(normalize_labels("\n\n".join(fragments)))
 
-    # Overview pass: no single window can see the whole video.
+    # Overview pass: no single window can see the whole video, so this one gets
+    # every finished point. Headings alone made it describe only the opening.
     outline = "\n".join(
-        re.sub(r'<[^>]+>', '', t).strip()
-        for t in re.findall(r'<h2>(.*?)</h2>', body, re.S)
+        ("\n" if tag == "h2" else "- ") + re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', text)).strip()
+        for tag, text in re.findall(r'<(h2|li)>(.*?)</\1>', body, re.S)
     )
     if progress_callback:
         progress_callback("Writing overview")

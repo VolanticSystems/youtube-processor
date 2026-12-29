@@ -17,7 +17,13 @@ from processor import (
     parse_chapter_group_output,
 )
 import processor
-from windowed_summary import context_blocks, drop_repeats, strip_fences, window_transcript_text
+from windowed_summary import (
+    context_blocks,
+    drop_repeats,
+    generate_windowed_summary,
+    strip_fences,
+    window_transcript_text,
+)
 
 
 # ============================================================
@@ -333,6 +339,20 @@ class TestPieceJoins:
 
     def test_markdown_bold_becomes_html(self):
         assert strip_fences("<li>a **b c** d</li>") == "<li>a <strong>b c</strong> d</li>"
+        assert strip_fences("<li>for two weeks**, then rest</li>") == "<li>for two weeks, then rest</li>"
+        assert strip_fences("<li>2**3 is 8</li>") == "<li>2**3 is 8</li>"
+
+    def test_overview_is_written_from_every_point(self):
+        segments = [{"start": float(t), "duration": 5.0, "text": "words"} for t in range(0, 1800, 5)]
+        prompts = []
+
+        def model(messages, max_tokens, purpose, label):
+            prompts.append(messages[0]["content"])
+            n = len(prompts)
+            return f"<h2>Part {n}</h2><ul>" + _point((n - 1) * 900 + 60, f"Finding number {n} about subject {n}.") + "</ul>", {}
+
+        generate_windowed_summary("x", "Title", segments, {}, model)
+        assert "Finding number 1" in prompts[-1] and "Finding number 2" in prompts[-1]
 
 
 class TestChapterText:
