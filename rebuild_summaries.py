@@ -118,6 +118,8 @@ def rebuild(cov, path, meta, summary_fn, transcript_fn):
         context_hint=meta.get('context_hint', ''),
         edited_paragraphs=ed_paras, fn_edited=fn_edited, fn_raw=fn_raw,
     )
+    pages = [io.open(os.path.join(path, f), encoding='utf-8').read() if f and os.path.exists(os.path.join(path, f)) else '' for f in (fn_edited, fn_raw)]
+    body = processor.snap_transcript_links(body, *pages)
     new_cov = coverage_ratio(body, segs)
     dur = meta.get('duration_seconds') or 0
     new_ts = [int(x) for x in re.findall(r'[?&]t=(\d+)s', body)]

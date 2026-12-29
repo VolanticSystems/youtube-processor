@@ -16,7 +16,8 @@ from processor import (
     insert_transcript_dropdowns,
     parse_chapter_group_output,
 )
-from windowed_summary import context_blocks, drop_repeats, strip_fences
+import processor
+from windowed_summary import context_blocks, drop_repeats, strip_fences, window_transcript_text
 
 
 # ============================================================
@@ -308,22 +309,22 @@ def _point(t, text):
 
 
 class TestPieceJoins:
-    ZINC = "Tissue analysis found about 1,000 times more calcium than zinc in the deposits, too much to stay dissolved."
+    ERRORS = "Testing found the old parser made about 1,000 times more errors than the new one, too many to repair by hand."
 
     def test_repeat_across_a_join_is_removed(self):
-        first = "<ul>" + _point(890, self.ZINC) + "</ul>"
-        second = "<ul>" + _point(900, "Analysis of the tissue deposits found 1,000 times more calcium than zinc.") + _point(960, "Fluorescent dyes then showed tiny spots in younger eyes.") + "</ul>"
+        first = "<ul>" + _point(890, self.ERRORS) + "</ul>"
+        second = "<ul>" + _point(900, "Testing found the old parser made 1,000 times more errors.") + _point(960, "Release builds then ran twice as fast on older machines.") + "</ul>"
         out = drop_repeats(first, second)
-        assert "zinc" not in out and "Fluorescent dyes" in out
+        assert "old parser" not in out and "Release builds" in out
 
     def test_different_points_are_kept(self):
-        first = "<ul>" + _point(890, self.ZINC) + "</ul>"
-        second = "<ul>" + _point(900, "Fluorescent dyes then showed tiny spots in younger eyes.") + "</ul>"
+        first = "<ul>" + _point(890, self.ERRORS) + "</ul>"
+        second = "<ul>" + _point(900, "Release builds then ran twice as fast on older machines.") + "</ul>"
         assert drop_repeats(first, second) == second
 
     def test_same_words_far_apart_are_kept(self):
-        second = "<ul>" + _point(1500, self.ZINC) + "</ul>"
-        assert drop_repeats("<ul>" + _point(890, self.ZINC) + "</ul>", second) == second
+        second = "<ul>" + _point(1500, self.ERRORS) + "</ul>"
+        assert drop_repeats("<ul>" + _point(890, self.ERRORS) + "</ul>", second) == second
 
     def test_context_is_one_minute_each_side_without_own_text(self):
         segs = [{"start": float(i * 10), "duration": 10.0, "text": f"w{i}"} for i in range(30)]
@@ -339,3 +340,86 @@ class TestChapterText:
         group = [{"title": "A", "start": 50, "end": 90}]
         out = parse_chapter_group_output('<!-- CHAPTER: A --><!-- SUMMARY --><ul></ul><!-- /SUMMARY --><!-- TRANSCRIPT --><p>keep me</p><span id="t64" class="ts-anchor"></span>rest<!-- /TRANSCRIPT -->', group, "v")
         assert "keep me" in out[0]["edited_paragraphs"][0]
+
+    def test_skipped_chapter_does_not_shift_the_others(self):
+        group = [{"title": "A", "start": 0, "end": 50}, {"title": "B", "start": 50, "end": 90}]
+        out = parse_chapter_group_output("<!-- CHAPTER: B --><!-- SUMMARY --><ul><li>b</li></ul><!-- /SUMMARY --><!-- TRANSCRIPT -->text b<!-- /TRANSCRIPT -->", group, "v")
+        assert out[0]["summary"] == "" and "b" in out[1]["summary"] and 'id="t50"' in out[1]["edited_paragraphs"][0]
+
+
+class TestRepeatsKeepRealPoints:
+    FIRST = "<ul>" + _point(890, "The cache rewrite in 2019 reduced average page load times by 12% in the pilot group.") + "</ul>"
+
+    @pytest.mark.parametrize("text", [
+        "The cache rewrite did not reduce average page load times in the pilot group.",
+        "The cache rewrite in 2021 reduced average page load times by 30% in the pilot group.",
+        "The cache rewrite in the pilot group reduced server memory use and simplified deployment.",
+    ])
+    def test_kept(self, text):
+        second = "<ul>" + _point(920, text) + "</ul>"
+        assert drop_repeats(self.FIRST, second) == second
+
+
+class TestBulletTimes:
+    def test_small_slip_is_corrected_and_far_time_left_alone(self):
+        html = '<li><a href="https://x/watch?v=x&t=%ds">'
+        assert "t=120s" in processor.snap_bullet_times(html % 130, [30, 120])
+        assert "t=700s" in processor.snap_bullet_times(html % 700, [30, 120])
+
+
+def test_voice_labels_reach_the_model():
+    segs = [{"start": 0.0, "duration": 5.0, "text": "a", "speaker": "SPEAKER_00"}, {"start": 5.0, "duration": 5.0, "text": "b", "speaker": "SPEAKER_01"}]
+    assert window_transcript_text(segs) == "[00:00] [SPEAKER_00] a [SPEAKER_01] b"
+
+
+class TestModelCalls:
+    """call_openrouter against a fake network: nothing incomplete may be returned as an answer."""
+
+    def run(self, monkeypatch, answers):
+        sent, logged, queue = [], [], list(answers)
+
+        class Response:
+            status_code = 200
+
+            def __init__(self, chunks):
+                self.chunks = chunks
+
+            def iter_lines(self):
+                for chunk in self.chunks:
+                    yield ("data: " + json.dumps(chunk, ensure_ascii=False)).encode("utf-8")
+
+        def post(*args, **kwargs):
+            sent.append(kwargs["json"]["max_tokens"])
+            return Response(queue.pop(0))
+
+        monkeypatch.setattr(processor.requests, "post", post)
+        monkeypatch.setattr(processor, "get_api_key", lambda: "x")
+        monkeypatch.setattr(processor, "get_pricing", lambda m: None)
+        monkeypatch.setattr(processor, "log_api_call", lambda *a: logged.append(a))
+        monkeypatch.setattr(processor.time, "sleep", lambda s: None)
+        try:
+            result = processor.call_openrouter("m", [{"role": "user", "content": "x"}], 10, purpose="t")[0]
+        except RuntimeError as e:
+            result = e
+        return result, sent, logged
+
+    @staticmethod
+    def chunk(text, finish=None):
+        return [{"choices": [{"delta": {"content": text}, "finish_reason": finish}], "usage": {"cost": 0.01}}]
+
+    def test_cut_off_answer_is_logged_and_retried_with_more_room(self, monkeypatch):
+        result, sent, logged = self.run(monkeypatch, [self.chunk("half", "length"), self.chunk("whole", "stop")])
+        assert result == "whole" and sent[1] == 2 * sent[0] and len(logged) == 2
+
+    def test_always_cut_off_stops_after_one_retry(self, monkeypatch):
+        result, sent, logged = self.run(monkeypatch, [self.chunk("half", "length")] * 3)
+        assert isinstance(result, RuntimeError) and len(sent) == len(logged) == 2
+
+    @pytest.mark.parametrize("finish", [None, "error"])
+    def test_unfinished_stream_is_never_an_answer(self, monkeypatch, finish):
+        assert isinstance(self.run(monkeypatch, [self.chunk("half", finish)] * 3)[0], RuntimeError)
+        assert self.run(monkeypatch, [self.chunk("half", finish), self.chunk("whole", "stop")])[0] == "whole"
+
+    def test_unusual_characters_survive(self, monkeypatch):
+        assert self.run(monkeypatch, [self.chunk("caf\u00e9 one\u2028two \u2014 three", "stop")])[0] == "caf\u00e9 one\u2028two \u2014 three"
+

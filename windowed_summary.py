@@ -56,9 +56,14 @@ def window_transcript_text(segs, block_seconds=30):
     lines = []
     buf = []
     bstart = None
+    voice = None
     for s in segs:
         if bstart is None:
             bstart = s["start"]
+        speaker = s.get("speaker")
+        if speaker and speaker != "Unknown" and speaker != voice:
+            buf.append(f"[{speaker}]")
+            voice = speaker
         buf.append(s["text"])
         if s["start"] - bstart >= block_seconds:
             t = int(bstart)
@@ -91,7 +96,8 @@ def context_blocks(segments, lo, hi, overlap=OVERLAP_SECONDS):
 
 
 SPEAKER_RULE = (
-    "The captions do not label speakers; '>>' only marks a change of speaker. Name a person, or use he or she, "
+    "Captions do not label speakers; '>>' only marks a change of speaker. Labels such as [SPEAKER_01] tell voices "
+    "apart but are not names, so do not print them. Name a person, or use he or she, "
     "only when the text given here makes clear who is talking at that moment. Being mentioned, thanked or "
     "introduced does not make someone the speaker. Otherwise write 'the speaker' or 'a participant', and "
     "rephrase to avoid he, she, his and her."
@@ -123,15 +129,33 @@ def previous_points(fragment, count=3):
             "words. Start with what comes next; add only a result they are missing:\n" + "\n".join(points))
 
 
-def drop_repeats(first, second, near=120, threshold=0.5):
-    """Remove from `second` any opening point that `first` already made just before the join."""
-    tail = [_bullet_info(b) for b in BULLET.findall(first)[-4:]]
+_NUMBER = re.compile(r"\d+|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|half|twice|double)\b")
+_NEGATION = re.compile(r"\b(?:not|no|never|none|without|cannot|neither|nor|failed)\b|n['\u2019]t\b")
+
+
+def _claims(html):
+    text = re.sub(r"<[^>]+>|\[[\d:]+\]", " ", html).replace(",", "").lower()
+    return set(_NUMBER.findall(text)), bool(_NEGATION.search(text))
+
+
+def drop_repeats(first, second, near=120, threshold=0.8):
+    """Remove from `second` an opening point that `first` already made just before the join.
+
+    A safety net only: the prompt already tells each piece what has been written.
+    Losing a real point is worse than an occasional repeat, so a point goes only
+    if nearly all its words, all its numbers and its negation match.
+    """
+    tail = [(*_bullet_info(b), *_claims(b)) for b in BULLET.findall(first)[-4:]]
     for bullet in BULLET.findall(second)[:3]:
         t, words = _bullet_info(bullet)
-        for t0, words0 in tail:
-            if t is None or t0 is None or abs(t - t0) > near or min(len(words), len(words0)) < 5:
+        numbers, negated = _claims(bullet)
+        for t0, words0, numbers0, negated0 in tail:
+            if t is None or t0 is None or abs(t - t0) > near or len(words) < 5:
                 continue
-            if len(words & words0) / min(len(words), len(words0)) >= threshold:
+            if not numbers <= numbers0 or negated != negated0:
+                continue
+            if len(words & words0) / len(words) >= threshold:
+                print(f"Repeat removed at a join: {re.sub('<[^>]+>', '', bullet).strip()[:160]}")
                 second = second.replace(bullet, "", 1)
                 break
     # a section left without any points goes too
@@ -248,7 +272,7 @@ def strip_fences(text):
     text = re.sub(r'^\s*```(?:html)?\s*\n?', '', text)
     text = re.sub(r'\n?\s*```\s*$', '', text)
     # models sometimes use markdown bold inside the HTML
-    text = re.sub(r'\*\*([^*<>\n]+?)\*\*', r'<strong>\1</strong>', text)
+    text = re.sub(r'(?<![\w*])\*\*(?=\S)([^*<>\n]+?)(?<=\S)\*\*(?![\w*])', r'<strong>\1</strong>', text)
     return text.strip()
 
 

@@ -350,6 +350,18 @@ def transcript_segments_to_vtt(transcript_json_path, vtt_output_path):
             f.write(f"{text}\n\n")
 
 
+def _subtitle_call(config, prompt, max_tokens, purpose, progress_callback):
+    """One piece of subtitle work. If it fails, its lines keep their previous text."""
+    try:
+        return call_openrouter(config["model"], [{"role": "user", "content": prompt}],
+                               max_tokens=max_tokens, timeout=180, purpose=purpose)[0]
+    except RuntimeError as e:
+        print(f"WARNING: {purpose} piece failed, keeping the previous text: {e}")
+        if progress_callback:
+            progress_callback(f"One subtitle piece failed and was left as it was: {e}")
+        return ""
+
+
 def generate_translated_vtt(transcript_json_path, vtt_output_path, progress_callback=None):
     """Translate transcript segments to English with overlapping chunks and cleanup pass."""
     with open(transcript_json_path, "r", encoding="utf-8") as f:
@@ -392,14 +404,7 @@ def generate_translated_vtt(transcript_json_path, vtt_output_path, progress_call
 
 {text_block}"""
 
-        content, _ = call_openrouter(
-            config["model"],
-            [{"role": "user", "content": prompt}],
-            max_tokens=len(chunk) * 100,
-            timeout=180,
-            purpose="subtitle_translation",
-            video_id="",
-        )
+        content = _subtitle_call(config, prompt, len(chunk) * 100, "subtitle_translation", progress_callback)
 
         parsed = {}
         for line in content.strip().split("\n"):
@@ -464,14 +469,7 @@ def generate_translated_vtt(transcript_json_path, vtt_output_path, progress_call
 
 {text_block}"""
 
-        content, _ = call_openrouter(
-            config["model"],
-            [{"role": "user", "content": prompt}],
-            max_tokens=len(chunk) * 100,
-            timeout=180,
-            purpose="subtitle_cleanup",
-            video_id="",
-        )
+        content = _subtitle_call(config, prompt, len(chunk) * 100, "subtitle_cleanup", progress_callback)
 
         parsed = {}
         for line in content.strip().split("\n"):
@@ -596,8 +594,23 @@ def get_pricing(model):
     return _pricing_cache[model]
 
 
+_video_spend = {}  # video_id -> real cost of its calls so far, as reported by the provider
+
+
+def cost_label(video_id, tokens_in, tokens_out, pricing):
+    """Real cost of a video's calls; an estimate only if the provider reported none."""
+    spent = _video_spend.pop(video_id, 0)
+    if spent:
+        return f"${spent:.3f}"
+    if pricing:
+        return f"~${tokens_in * pricing['prompt'] + tokens_out * pricing['completion']:.3f}"
+    return "unknown"
+
+
 def log_api_call(model, purpose, video_id, usage, pricing):
     """Append a log entry for an API call to api_log.jsonl."""
+    if video_id and usage.get("cost"):
+        _video_spend[video_id] = _video_spend.get(video_id, 0) + usage["cost"]
     config = load_config()
     log_path = Path(config.get("output_dir", "./library")) / "api_log.jsonl"
 
@@ -633,7 +646,7 @@ def _is_retryable_error(error_str):
     """Check if an API error is a transient provider issue worth retrying."""
     retryable = ["502", "503", "provider_unavailable", "Network connection lost",
                  "connection reset", "Connection reset", "RemoteDisconnected",
-                 "cut off at the length limit", "returned empty response"]
+                 "returned empty response", "ended before the answer was finished", "stopped responding"]
     return any(r in error_str for r in retryable)
 
 
@@ -659,10 +672,12 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
     label = progress_label or purpose or "API call"
     max_retries = 3
     last_error = None
+    limit_raised = False
 
     for attempt in range(max_retries):
-        if attempt > 0 and progress_callback:
-            progress_callback(f"{label} (retry {attempt + 1}/{max_retries} after provider error)")
+        if attempt > 0:
+            if progress_callback:
+                progress_callback(f"{label} (retry {attempt + 1}/{max_retries}: {str(last_error)[:80]})")
             time.sleep(30)  # wait before retry
 
         try:
@@ -678,9 +693,6 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                 timeout=(15, timeout),
                 stream=True,
             )
-
-            # The stream does not declare a charset, and requests would assume latin-1.
-            response.encoding = "utf-8"
 
             if response.status_code != 200:
                 try:
@@ -700,11 +712,11 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
             generation_id = None
             thinking_shown = False
             last_token_time = time.time()
-            stall_limit = 60
-
-            for line in response.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
+            # Lines are split as bytes: splitting decoded text also breaks on characters
+            # such as U+2028 that can legitimately occur inside an answer.
+            for line in response.iter_lines():
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", "replace")
                 if line.startswith("data: "):
                     payload = line[6:]
                     if payload.strip() == "[DONE]":
@@ -737,21 +749,15 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                     except json.JSONDecodeError:
                         continue
 
-                if time.time() - last_token_time > stall_limit and token_count > 0:
+                # Keep-alive lines defeat the read timeout, so watch for real output.
+                # The first words can take longer, because the model may be thinking.
+                if time.time() - last_token_time > (60 if token_count else 180):
                     raise RuntimeError(
                         f"API stopped responding after {token_count:,} tokens "
                         f"({int(time.time() - last_token_time)}s since last token)"
                     )
 
             content = "".join(content_parts)
-            if finish_reason == "length":
-                raise RuntimeError(f"Answer cut off at the length limit for {purpose}")
-            if not content.strip():
-                raise RuntimeError(f"OpenRouter returned empty response for {purpose}")
-
-            if progress_callback:
-                progress_callback(f"{label} (complete, ~{token_count:,} tokens)")
-
             est_output_tokens = int(token_count / 0.75)
             prompt_text = "".join(m.get("content", "") for m in messages)
             est_input_tokens = int(len(prompt_text.split()) / 0.75)
@@ -763,8 +769,25 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
             }
 
             pricing = get_pricing(model)
+            # Logged before the answer is judged: an unusable answer is still paid for.
             log_api_call(model, purpose, video_id, usage, pricing)
 
+            if finish_reason == "length":
+                last_error = RuntimeError(f"Answer cut off at the length limit for {purpose}")
+                if limit_raised or attempt == max_retries - 1:
+                    raise last_error
+                limit_raised = True
+                request_body["max_tokens"] *= 2
+                continue
+            if finish_reason == "content_filter":
+                raise RuntimeError(f"The model's content filter stopped the answer for {purpose}")
+            if not content.strip():
+                raise RuntimeError(f"OpenRouter returned empty response for {purpose}")
+            if finish_reason != "stop":
+                raise RuntimeError(f"The stream ended before the answer was finished for {purpose} ({finish_reason})")
+
+            if progress_callback:
+                progress_callback(f"{label} (complete, ~{token_count:,} tokens)")
             return content, usage
 
         except RuntimeError as e:
@@ -772,7 +795,7 @@ def call_openrouter(model, messages, max_tokens, timeout=300, purpose="", video_
                 last_error = e
                 continue
             raise
-        except (requests.ConnectionError, requests.Timeout) as e:
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as e:
             if attempt < max_retries - 1:
                 last_error = e
                 continue
@@ -987,7 +1010,7 @@ RAW TRANSCRIPT:
     for chunk_start_time, anchor_list, content in all_blocks:
         # Split on span anchors
         parts = re.split(r'(<span id="t\d+" class="ts-anchor"></span>)', content)
-        current_id = None
+        current_id = anchor_list[0] if anchor_list else None  # text before the first marker
 
         for part in parts:
             span_match = re.match(r'<span id="(t\d+)" class="ts-anchor"></span>', part)
@@ -1151,12 +1174,34 @@ RAW TRANSCRIPT:
     return chapter_results, usage
 
 
+def _match_chapters(titles, group):
+    """For each title the model wrote, the index of its chapter in the group, or None."""
+    norm = lambda t: re.sub(r"\W+", "", t).lower()
+    wanted = [norm(ch["title"]) for ch in group]
+    found, used = [], set()
+    for title in titles:
+        j = next((j for j, w in enumerate(wanted) if j not in used and w == norm(title)), None)
+        if j is not None:
+            used.add(j)
+        found.append(j)
+    if len(titles) == len(group):  # reworded titles: position is safe when none is missing
+        for i, j in enumerate(found):
+            if j is None and i not in used:
+                found[i] = i
+                used.add(i)
+    return found
+
+
 def parse_chapter_group_output(content, group, video_id):
     """Parse AI output into per-chapter summaries and edited transcript blocks."""
     parts = re.split(r'<!-- CHAPTER:\s*(.+?)\s*-->', content)
+    chapter_index = _match_chapters(parts[1::2], group)
 
-    results = []
+    by_chapter = {}
     for i in range(1, len(parts), 2):
+        ch_index = chapter_index[(i - 1) // 2]
+        if ch_index is None:
+            continue
         block = parts[i + 1] if i + 1 < len(parts) else ""
 
         # Extract summary
@@ -1173,15 +1218,14 @@ def parse_chapter_group_output(content, group, video_id):
             transcript_raw = transcript_match.group(1).strip()
         else:
             after_summary = re.split(r'<!-- /SUMMARY -->', block, 1)
-            transcript_raw = after_summary[1].strip() if len(after_summary) > 1 else block.strip()
+            transcript_raw = after_summary[1].strip() if len(after_summary) > 1 else block.replace(summary_html, "", 1).strip()
 
         # Post-process transcript into clean <p id="tXXX"> blocks
         edited_paragraphs = []
         t_parts = re.split(r'(<span id="t\d+" class="ts-anchor"></span>)', transcript_raw)
         # A chapter can start between two anchors. Text before its first anchor
         # belongs to the chapter start; without an ID it would be dropped.
-        ch_index = (i - 1) // 2
-        current_id = f't{int(group[ch_index]["start"])}' if ch_index < len(group) else None
+        current_id = f't{int(group[ch_index]["start"])}'
 
         for part in t_parts:
             span_match = re.match(r'<span id="(t\d+)" class="ts-anchor"></span>', part)
@@ -1200,30 +1244,13 @@ def parse_chapter_group_output(content, group, video_id):
                     )
                 current_id = None
 
-        results.append({
-            "summary": summary_html,
-            "edited_paragraphs": edited_paragraphs,
-        })
+        by_chapter[ch_index] = {"summary": summary_html, "edited_paragraphs": edited_paragraphs}
 
-    # Trim extra results if AI produced more markers than chapters
-    results = results[:len(group)]
-
-    # Match metadata from group
-    for j, ch in enumerate(group):
-        if j < len(results):
-            results[j]["title"] = ch["title"]
-            results[j]["start"] = ch["start"]
-            results[j]["end"] = ch["end"]
-        else:
-            results.append({
-                "title": ch["title"],
-                "start": ch["start"],
-                "end": ch["end"],
-                "summary": "",
-                "edited_paragraphs": [],
-            })
-
-    return results
+    return [
+        {"summary": "", "edited_paragraphs": [], **by_chapter.get(j, {}),
+         "title": ch["title"], "start": ch["start"], "end": ch["end"]}
+        for j, ch in enumerate(group)
+    ]
 
 
 def _label_seconds(label):
@@ -1234,14 +1261,19 @@ def _label_seconds(label):
     return secs
 
 
-def snap_bullet_times(html, source_times):
-    """Move any bullet link that is not at a recorded time to the nearest recorded one."""
+def snap_bullet_times(html, source_times, within=45):
+    """Correct small slips in bullet times to the recorded time next to them.
+
+    A time with nothing recorded nearby is left alone: moving it further would
+    turn a possibly right link into a certainly wrong one.
+    """
     if not source_times:
         return html
 
     def fix(m):
         t = int(m.group(2))
-        return m.group(1) + str(min(source_times, key=lambda x: abs(x - t))) + "s"
+        nearest = min(source_times, key=lambda x: abs(x - t))
+        return m.group(1) + str(nearest if abs(nearest - t) <= within else t) + "s"
     return re.sub(r'(<li>\s*<a href="[^"]*[?&]t=)(\d+)s', fix, html)
 
 
@@ -1805,24 +1837,31 @@ def process_local_video(file_path, title, category="Uncategorized", source_lang=
         if progress_callback:
             progress_callback(f"Step {step_state[0]}/{step_state[1]}: {msg}")
 
-    transcript_lines = build_condensed_transcript(segments)
-
     total_input = 0
     total_output = 0
 
+    # Edited transcript first: its paragraphs feed the summary dropdowns.
     step_state[0] = 1
-    summary_content, summary_usage = generate_summary(
-        video_id, transcript_lines, config, step_callback, context_hint,
-        fn_transcript_edited=fn_transcript_edited, fn_transcript_full=fn_transcript_full,
-    )
-    total_input += summary_usage.get("prompt_tokens", 0)
-    total_output += summary_usage.get("completion_tokens", 0)
-
     edited_paragraphs, edited_usage = generate_edited_transcript(
         video_id, segments, config, step_callback, context_hint, step_state=step_state
     )
     total_input += edited_usage.get("prompt_tokens", 0)
     total_output += edited_usage.get("completion_tokens", 0)
+
+    def _summary_call(messages, max_tokens, purpose, label):
+        return call_openrouter(
+            config["model"], messages, max_tokens, purpose=purpose, video_id=video_id,
+            progress_callback=step_callback, progress_label=label,
+        )
+
+    summary_content, summary_usage = generate_windowed_summary(
+        video_id, title, segments, config, _summary_call,
+        progress_callback=step_callback, context_hint=context_hint,
+        edited_paragraphs=edited_paragraphs,
+        fn_edited=fn_transcript_edited, fn_raw=fn_transcript_full,
+    )
+    total_input += summary_usage.get("prompt_tokens", 0)
+    total_output += summary_usage.get("completion_tokens", 0)
 
     # Add 10-minute dividers (same as process_video)
     edited_parts = []
@@ -1848,13 +1887,10 @@ def process_local_video(file_path, title, category="Uncategorized", source_lang=
 
     # Cost
     pricing = get_pricing(config["model"])
-    if pricing:
-        est_cost = total_input * pricing["prompt"] + total_output * pricing["completion"]
-    else:
-        est_cost = 0
-    cost_str = f"~${est_cost:.3f}"
+    cost_str = cost_label(video_id, total_input, total_output, pricing)
 
     # Save summary HTML
+    summary_content = snap_transcript_links(summary_content, edited_html, raw_html)
     summary_html = wrap_summary_html(title, summary_content, video_id, duration_str, cost_str)
     # Rewrite YouTube timestamp links to local player links
     summary_html = re.sub(
@@ -2119,11 +2155,7 @@ def process_video(video_id, progress_callback=None, context_hint="", category=""
 
     # Calculate cost using live pricing
     pricing = get_pricing(config["model"])
-    if pricing:
-        est_cost = total_input * pricing["prompt"] + total_output * pricing["completion"]
-    else:
-        est_cost = 0
-    cost_str = f"~${est_cost:.3f}"
+    cost_str = cost_label(video_id, total_input, total_output, pricing)
 
     # Save summary HTML
     summary_content = snap_transcript_links(summary_content, edited_html, raw_html)
