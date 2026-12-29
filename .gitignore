@@ -36,5 +36,4 @@ prototyping/
 chapters/
 
 # Scratch files
-temp/*
-!temp/README.md
+temp/
